@@ -637,6 +637,113 @@ func TestModuleDirAcceptsModuleCache(t *testing.T) {
 	is.True(dir != "")
 }
 
+func TestModuleDirErrorHidesOutsideMetadata(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+
+	outside := t.TempDir()
+	existing := filepath.Join(outside, "existing")
+	is.NoErr(os.Mkdir(existing, 0o755))
+	missing := filepath.Join(outside, "missing", "nested")
+	secretTarget := filepath.Join(outside, "secret-target")
+	is.NoErr(os.Mkdir(secretTarget, 0o755))
+	symlink := filepath.Join(outside, "link")
+	is.NoErr(os.Symlink(secretTarget, symlink))
+
+	probe := func(target string) string {
+		t.Helper()
+		root := t.TempDir()
+		write(t, filepath.Join(root, "go.mod"),
+			"module example.com/app\n\ngo 1.24\n\nrequire example.com/ext v0.0.0\n\nreplace example.com/ext => "+target+"\n")
+		_, err := moduleDir(root, "example.com/ext", nil)
+		is.HasErr(err)
+		msg := err.Error()
+		is.True(!strings.Contains(msg, "secret-target"))
+		return strings.ReplaceAll(msg, target, "<PATH>")
+	}
+
+	gotExisting := probe(existing)
+	gotMissing := probe(missing)
+	gotSymlink := probe(symlink)
+
+	is.Eq(gotExisting, gotMissing)
+	is.Eq(gotExisting, gotSymlink)
+}
+
+func TestModuleDirRejectsCacheRedirect(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+
+	cacheOut, err := exec.Command("go", "env", "GOMODCACHE").Output()
+	is.NoErr(err)
+	cache := strings.TrimSpace(string(cacheOut))
+	is.True(cache != "")
+
+	modOut, err := exec.Command("go", "list", "-m", "-f", "{{.Version}} {{.Dir}}", "github.com/croaky/is").Output()
+	is.NoErr(err)
+	fields := strings.Fields(strings.TrimSpace(string(modOut)))
+	is.Eq(len(fields), 2)
+	isVersion, isDir := fields[0], fields[1]
+
+	goSum, err := os.ReadFile("go.sum")
+	is.NoErr(err)
+
+	cases := []struct {
+		name    string
+		replace string
+	}{
+		{"cached module dir", isDir},
+		{"cache root", cache},
+		{"another module@version", "github.com/croaky/is " + isVersion},
+	}
+
+	for _, tc := range cases {
+		root := t.TempDir()
+		write(t, filepath.Join(root, "go.mod"),
+			"module example.com/app\n\ngo 1.24\n\nrequire example.com/ext v0.0.0\n\nreplace example.com/ext => "+tc.replace+"\n")
+		write(t, filepath.Join(root, "go.sum"), string(goSum))
+		sheet := filepath.Join(root, "app.css")
+		write(t, sheet, "@layer components { .card { color: red; } }\n")
+		write(t, filepath.Join(root, "index.hml"), ".card\n")
+
+		got, err := run(root, []string{sheet}, []string{"example.com/ext"}, nil, nil)
+		is.HasErr(err)
+		is.Eq(len(got), 0)
+	}
+}
+
+func TestModuleDirRejectsRootSkipAndIgnoredDirs(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+
+	root := t.TempDir()
+	git := exec.Command("git", "init", "-q")
+	git.Dir = root
+	is.NoErr(git.Run())
+
+	write(t, filepath.Join(root, ".gitignore"), "build/\n")
+	write(t, filepath.Join(root, "build", "mod.css"), "@layer components { .ignored-mod { color: red; } }\n")
+	write(t, filepath.Join(root, ".git", "mod.css"), "@layer components { .git-mod { color: red; } }\n")
+	write(t, filepath.Join(root, "submod", "mod.css"), "@layer components { .submod-class { color: red; } }\n")
+	sheet := filepath.Join(root, "app.css")
+	write(t, sheet, "@layer components { .card { color: red; } }\n")
+	write(t, filepath.Join(root, "index.hml"), ".card\n")
+
+	for _, target := range []string{".", "./.git", "./build"} {
+		write(t, filepath.Join(root, "go.mod"),
+			"module example.com/app\n\ngo 1.24\n\nrequire example.com/ext v0.0.0\n\nreplace example.com/ext => "+target+"\n")
+		got, err := run(root, []string{sheet}, []string{"example.com/ext"}, nil, nil)
+		is.HasErr(err)
+		is.Eq(len(got), 0)
+	}
+
+	write(t, filepath.Join(root, "go.mod"),
+		"module example.com/app\n\ngo 1.24\n\nrequire example.com/ext v0.0.0\n\nreplace example.com/ext => ./submod\n")
+	got, err := run(root, []string{sheet}, []string{"example.com/ext"}, nil, nil)
+	is.NoErr(err)
+	is.Eq(got, []string{"unused: .submod-class"})
+}
+
 func TestRefsRejectsGoItCannotParse(t *testing.T) {
 	t.Parallel()
 	is := is.New(t)

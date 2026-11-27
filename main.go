@@ -29,6 +29,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -234,56 +235,206 @@ func moduleClasses(r *os.Root) ([]string, error) {
 	return out, err
 }
 
-// moduleDir is the resolved directory of a module the app requires. It
-// accepts a directory inside GOMODCACHE, inside root, or inside one of
-// allowed (from -module-dir). Any other directory fails before any file
-// there is listed.
+type goModule struct {
+	Path    string    `json:"Path"`
+	Version string    `json:"Version"`
+	Dir     string    `json:"Dir"`
+	Replace *goModule `json:"Replace"`
+}
+
+// moduleDir returns the resolved directory of a module the app
+// requires. An unreplaced module must match its exact versioned
+// directory in GOMODCACHE. A replaced module must lie inside a
+// -module-dir directory, or inside a non-ignored, non-skipped
+// subdirectory of -root. Authorization runs before EvalSymlinks so an
+// unauthorized path leaks no outside filesystem metadata.
 func moduleDir(root, module string, allowed []string) (string, error) {
-	cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", module)
+	cmd := exec.Command("go", "list", "-m", "-json", module)
 	cmd.Dir = root
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("go list -m %s: %w", module, err)
 	}
-	dir := strings.TrimSpace(string(out))
+	var mod goModule
+	if err := json.Unmarshal(out, &mod); err != nil {
+		return "", fmt.Errorf("go list -m %s: %w", module, err)
+	}
+	dir := strings.TrimSpace(mod.Dir)
 	// An empty Dir means the module is not downloaded, and reading no
 	// module would report each of its rules as unused.
 	if dir == "" {
 		return "", fmt.Errorf("go list -m %s: no source directory; run go mod download", module)
 	}
-	resolved, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return "", err
-	}
-	bases := allowedModuleBases(root, allowed)
-	for _, base := range bases {
-		if withinDir(resolved, base) {
+	cleanDir := filepath.Clean(dir)
+	denied := fmt.Errorf("module %s directory %q is not allowed", module, dir)
+
+	if mod.Replace == nil && mod.Path == module && mod.Version != "" &&
+		!strings.ContainsAny(mod.Version, "/\\") && filepath.IsLocal(mod.Version) {
+		if resolved, ok := matchModuleCache(root, module, mod.Version, cleanDir); ok {
 			return resolved, nil
 		}
 	}
-	return "", fmt.Errorf("module %s directory %q is outside -root and GOMODCACHE", module, resolved)
+
+	for _, base := range allowed {
+		if resolved, ok := matchAllowedDir(cleanDir, base); ok {
+			return resolved, nil
+		}
+	}
+
+	if resolved, ok := matchRootSubdir(root, cleanDir); ok {
+		return resolved, nil
+	}
+
+	return "", denied
 }
 
-func allowedModuleBases(root string, allowed []string) []string {
-	var bases []string
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		bases = append(bases, resolved)
-	}
+func matchModuleCache(root, module, version, cleanDir string) (string, bool) {
 	cmd := exec.Command("go", "env", "GOMODCACHE")
 	cmd.Dir = root
-	if out, err := cmd.Output(); err == nil {
-		if cache := strings.TrimSpace(string(out)); cache != "" {
-			if resolved, err := filepath.EvalSymlinks(cache); err == nil {
-				bases = append(bases, resolved)
-			}
+	out, err := cmd.Output()
+	if err != nil {
+		return "", false
+	}
+	cache := strings.TrimSpace(string(out))
+	if cache == "" {
+		return "", false
+	}
+	suffix := filepath.FromSlash(escapeModPath(module)) + "@" + escapeModPath(version)
+	expected := filepath.Clean(filepath.Join(cache, suffix))
+	resCache, err := filepath.EvalSymlinks(cache)
+	if err != nil {
+		return "", false
+	}
+	expectedRes := filepath.Clean(filepath.Join(resCache, suffix))
+	if cleanDir != expected && cleanDir != expectedRes {
+		return "", false
+	}
+	resolved, err := filepath.EvalSymlinks(cleanDir)
+	if err != nil {
+		return "", false
+	}
+	expResolved, err := filepath.EvalSymlinks(expected)
+	if err != nil || resolved != expResolved {
+		return "", false
+	}
+	return resolved, true
+}
+
+func matchAllowedDir(cleanDir, base string) (string, bool) {
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return "", false
+	}
+	resBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		return "", false
+	}
+	if !withinDir(cleanDir, absBase) && !withinDir(cleanDir, resBase) {
+		return "", false
+	}
+	resolved, err := filepath.EvalSymlinks(cleanDir)
+	if err != nil || !withinDir(resolved, resBase) {
+		return "", false
+	}
+	return resolved, true
+}
+
+func matchRootSubdir(root, cleanDir string) (string, bool) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", false
+	}
+	resRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return "", false
+	}
+	var rel string
+	if r, ok := strictSubdirRel(cleanDir, absRoot); ok {
+		rel = r
+	} else if r, ok := strictSubdirRel(cleanDir, resRoot); ok {
+		rel = r
+	} else {
+		return "", false
+	}
+	if hasSkipDir(rel) || isGitIgnored(root, rel) {
+		return "", false
+	}
+	resolved, err := filepath.EvalSymlinks(cleanDir)
+	if err != nil {
+		return "", false
+	}
+	relResolved, ok := strictSubdirRel(resolved, resRoot)
+	if !ok || hasSkipDir(relResolved) || isGitIgnored(root, relResolved) {
+		return "", false
+	}
+	return resolved, true
+}
+
+func strictSubdirRel(dir, base string) (string, bool) {
+	rel, err := filepath.Rel(base, dir)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
+func hasSkipDir(rel string) bool {
+	for part := range strings.SplitSeq(filepath.ToSlash(rel), "/") {
+		if skipDirs[part] {
+			return true
 		}
 	}
-	for _, dir := range allowed {
-		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
-			bases = append(bases, resolved)
+	return false
+}
+
+func isGitIgnored(root, rel string) bool {
+	r, err := openRoot(root)
+	if err != nil {
+		return true
+	}
+	defer r.Close()
+	fi, err := r.Lstat(".git")
+	if errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	if err != nil || (!fi.IsDir() && !fi.Mode().IsRegular()) {
+		return true
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return true
+	}
+	gitDir := filepath.Join(abs, ".git")
+	cmd := exec.Command("git", "-c", "safe.bareRepository=explicit",
+		"--git-dir="+gitDir, "--work-tree="+abs,
+		"check-ignore", "-q", "--", rel)
+	cmd.Dir = abs
+	cmd.Env = append(os.Environ(), "GIT_CEILING_DIRECTORIES="+filepath.Dir(abs))
+	err = cmd.Run()
+	if err == nil {
+		return true
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false
+	}
+	return true
+}
+
+// escapeModPath encodes uppercase ASCII letters as "!x" to match the
+// directory layout Go uses in GOMODCACHE.
+func escapeModPath(s string) string {
+	var b strings.Builder
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			b.WriteByte('!')
+			b.WriteByte(c + 'a' - 'A')
+		} else {
+			b.WriteByte(c)
 		}
 	}
-	return bases
+	return b.String()
 }
 
 func withinDir(dir, base string) bool {

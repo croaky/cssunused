@@ -42,10 +42,11 @@ go tool cssunused -sheet ui/css/app.css
   views, scripts, and Go for the classes it writes. A module with no
   sheet is fine when its Go writes a class; a module that does neither
   is an error. The command finds the module with `go list -m`, so the
-  app's `go.mod` must require it. The resolved module directory must lie
-  inside `GOMODCACHE`, `-root`, or a `-module-dir` directory. The lint
-  does not read a module's sheet, because the module keeps the rules of
-  its own repo.
+  app's `go.mod` must require it. An unreplaced module must resolve to
+  its own versioned directory in `GOMODCACHE`. A replaced module must
+  lie inside a `-module-dir` directory, or inside a non-ignored,
+  non-skipped subdirectory of `-root`. The lint does not read a module's
+  sheet, because the module keeps the rules of its own repo.
 - `-module-dir dir`: an outside directory that a `-module` `replace`
   directive may read in a local experiment. Repeat it for each
   directory. The operator names it on the command line, so the change
