@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/croaky/is"
@@ -476,6 +477,105 @@ func TestRefsRejectsSymlinkParentOfDotDotRoot(t *testing.T) {
 	is.True(!refs["inside-app"])
 
 	refs, err = Refs(filepath.Join("..", "real", "web"), nil)
+	is.NoErr(err)
+	is.True(refs["inside-app"])
+}
+
+func TestRefsRejectsSymlinkParentOfAbsoluteRootFromSiblingWD(t *testing.T) {
+	is := is.New(t)
+	checkout := t.TempDir()
+	outside := t.TempDir()
+
+	write(t, filepath.Join(outside, "web", "app.ts"), `el.classList.add("outside-repo");`+"\n")
+	is.NoErr(os.Symlink(outside, filepath.Join(checkout, "apps")))
+
+	write(t, filepath.Join(checkout, "real", "web", "app.ts"), `el.classList.add("inside-app");`+"\n")
+	is.NoErr(os.Symlink(filepath.Join(checkout, "real"), filepath.Join(checkout, "alias")))
+
+	sub := filepath.Join(checkout, "sub")
+	is.NoErr(os.Mkdir(sub, 0o755))
+	t.Chdir(sub)
+
+	refs, err := Refs(filepath.Join(checkout, "apps", "web"), nil)
+	is.HasErr(err)
+	is.True(!refs["outside-repo"])
+
+	refs, err = Refs(filepath.Join(checkout, "alias", "web"), nil)
+	is.HasErr(err)
+	is.True(!refs["inside-app"])
+
+	refs, err = Refs(filepath.Join(checkout, "real", "web"), nil)
+	is.NoErr(err)
+	is.True(refs["inside-app"])
+
+	// A symlink parent that points to the working directory itself must fail.
+	t.Chdir(filepath.Join(checkout, "real"))
+	refs, err = Refs(filepath.Join(checkout, "alias", "web"), nil)
+	is.HasErr(err)
+	is.True(!refs["inside-app"])
+}
+
+func TestRefsRejectsSymlinkParentOfAbsoluteRootFromUnrelatedWD(t *testing.T) {
+	is := is.New(t)
+	checkout := t.TempDir()
+	outside := t.TempDir()
+
+	write(t, filepath.Join(outside, "web", "app.ts"), `el.classList.add("outside-repo");`+"\n")
+	is.NoErr(os.Symlink(outside, filepath.Join(checkout, "apps")))
+
+	write(t, filepath.Join(checkout, "real", "web", "app.ts"), `el.classList.add("inside-app");`+"\n")
+	is.NoErr(os.Symlink(filepath.Join(checkout, "real"), filepath.Join(checkout, "alias")))
+
+	for _, wd := range []string{string(filepath.Separator), "/usr"} {
+		if _, err := os.Stat(wd); err != nil {
+			continue
+		}
+		t.Chdir(wd)
+
+		refs, err := Refs(filepath.Join(checkout, "apps", "web"), nil)
+		is.HasErr(err)
+		is.True(!refs["outside-repo"])
+
+		refs, err = Refs(filepath.Join(checkout, "alias", "web"), nil)
+		is.HasErr(err)
+		is.True(!refs["inside-app"])
+
+		refs, err = Refs(filepath.Join(checkout, "real", "web"), nil)
+		is.NoErr(err)
+		is.True(refs["inside-app"])
+	}
+}
+
+func TestRefsRejectsSymlinkParentOfDotDotRootClimbingToRoot(t *testing.T) {
+	is := is.New(t)
+	checkout := t.TempDir()
+	outside := t.TempDir()
+
+	write(t, filepath.Join(outside, "web", "app.ts"), `el.classList.add("outside-repo");`+"\n")
+	is.NoErr(os.Symlink(outside, filepath.Join(checkout, "apps")))
+
+	write(t, filepath.Join(checkout, "real", "web", "app.ts"), `el.classList.add("inside-app");`+"\n")
+	is.NoErr(os.Symlink(filepath.Join(checkout, "real"), filepath.Join(checkout, "alias")))
+
+	sub := filepath.Join(checkout, "sub")
+	is.NoErr(os.Mkdir(sub, 0o755))
+	t.Chdir(sub)
+
+	climb := func(abs string) string {
+		vol := filepath.VolumeName(abs)
+		rel := strings.TrimPrefix(filepath.ToSlash(strings.TrimPrefix(abs, vol)), "/")
+		return filepath.FromSlash(strings.Repeat("../", 32) + rel)
+	}
+
+	refs, err := Refs(climb(filepath.Join(checkout, "apps", "web")), nil)
+	is.HasErr(err)
+	is.True(!refs["outside-repo"])
+
+	refs, err = Refs(climb(filepath.Join(checkout, "alias", "web")), nil)
+	is.HasErr(err)
+	is.True(!refs["inside-app"])
+
+	refs, err = Refs(climb(filepath.Join(checkout, "real", "web")), nil)
 	is.NoErr(err)
 	is.True(refs["inside-app"])
 }

@@ -51,11 +51,12 @@ func Refs(root string, builders []string) (map[string]bool, error) {
 }
 
 // openRoot opens dir as an os.Root. A dir that is a symlink fails,
-// because os.OpenRoot follows symlinks in the root path. When dir lies
-// below the working directory (relative or absolute), each path
-// component below the working directory must not be a symlink. When dir
-// starts with "..", each component below the leading ".." ancestor must
-// not be a symlink.
+// because os.OpenRoot follows symlinks in the root path. For a local
+// relative dir, each component below the working directory must not be
+// a symlink. For a dir starting with "..", each component below the
+// leading ".." ancestor must not be a symlink. An absolute dir, or a
+// ".." chain that reaches the filesystem root, checks each component
+// below the nearest common ancestor with the working directory.
 func openRoot(dir string) (*os.Root, error) {
 	clean := filepath.Clean(dir)
 	if filepath.IsLocal(clean) {
@@ -70,23 +71,124 @@ func openRoot(dir string) (*os.Root, error) {
 			if baseAbs, err := filepath.Abs(base); err == nil && baseAbs != filepath.Dir(baseAbs) {
 				return openNoSymlinks(base, rest)
 			}
-			if abs, err := filepath.Abs(clean); err == nil {
-				if wdRest, ok := relBelowWD(abs); ok && wdRest != "" {
-					return openNoSymlinks(".", wdRest)
-				}
-			}
 		}
-	} else if rest, ok := relBelowWD(clean); ok && rest != "" {
-		return openNoSymlinks(".", rest)
+		abs, err := filepath.Abs(clean)
+		if err != nil {
+			return nil, err
+		}
+		return openAbsRoot(abs)
 	}
-	fi, err := os.Lstat(clean)
+	return openAbsRoot(clean)
+}
+
+// openAbsRoot opens clean, a cleaned absolute path, through an os.Root
+// on the nearest common ancestor of the working directory and clean.
+// Every component below that ancestor must not be a symlink. When only
+// the filesystem root is shared, openAbsRoot checks every component
+// below it, skipping a top-level system symlink such as /var.
+func openAbsRoot(clean string) (*os.Root, error) {
+	vol := filepath.VolumeName(clean)
+	afterVol := strings.TrimPrefix(clean, vol)
+	trimmed := strings.TrimPrefix(filepath.ToSlash(afterVol), "/")
+	fsRoot := vol + string(filepath.Separator)
+	if trimmed == "" {
+		return os.OpenRoot(fsRoot)
+	}
+	parts := strings.Split(trimmed, "/")
+
+	ancestors, err := wdAncestors()
 	if err != nil {
 		return nil, err
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%s is a symlink", dir)
+	rootDepth := len(ancestors)
+	if rootInfo, err := os.Stat(fsRoot); err == nil && os.SameFile(ancestors[len(ancestors)-1], rootInfo) {
+		rootDepth = len(ancestors) - 1
 	}
-	return os.OpenRoot(clean)
+
+	bestDepth := len(ancestors)
+	bestPart := -1
+	prefix := fsRoot
+	for i, part := range parts {
+		prefix = filepath.Join(prefix, part)
+		fi, err := os.Lstat(prefix)
+		if err != nil {
+			break
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			// Follow only a top-level system symlink (such as /var on
+			// macOS) when more path components follow it.
+			if i > 0 || len(parts) == 1 {
+				break
+			}
+			fi, err = os.Stat(prefix)
+			if err != nil {
+				break
+			}
+		}
+		for d, anc := range ancestors {
+			if d >= bestDepth || d == rootDepth {
+				break
+			}
+			if os.SameFile(anc, fi) {
+				bestDepth = d
+				bestPart = i
+				break
+			}
+		}
+	}
+
+	if bestPart >= 0 {
+		base := ancestorRel(bestDepth)
+		if bestPart == len(parts)-1 {
+			return os.OpenRoot(base)
+		}
+		rest := filepath.FromSlash(strings.Join(parts[bestPart+1:], "/"))
+		return openNoSymlinks(base, rest)
+	}
+
+	base := fsRoot
+	restParts := parts
+	if len(parts) > 1 {
+		if fi, err := os.Lstat(filepath.Join(fsRoot, parts[0])); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			base = filepath.Join(fsRoot, parts[0])
+			restParts = parts[1:]
+		}
+	}
+	return openNoSymlinks(base, filepath.FromSlash(strings.Join(restParts, "/")))
+}
+
+// wdAncestors returns the file identity of the working directory and
+// each parent up to the filesystem root, ordered from "." outward.
+func wdAncestors() ([]os.FileInfo, error) {
+	var out []os.FileInfo
+	rel := "."
+	for {
+		fi, err := os.Stat(rel)
+		if err != nil {
+			if len(out) > 0 {
+				return out, nil
+			}
+			return nil, err
+		}
+		if len(out) > 0 && os.SameFile(out[len(out)-1], fi) {
+			return out, nil
+		}
+		out = append(out, fi)
+		if rel == "." {
+			rel = ".."
+		} else {
+			rel = filepath.Join(rel, "..")
+		}
+	}
+}
+
+// ancestorRel returns the relative path from "." to the ancestor at
+// depth parent steps above it.
+func ancestorRel(depth int) string {
+	if depth == 0 {
+		return "."
+	}
+	return filepath.FromSlash(strings.TrimSuffix(strings.Repeat("../", depth), "/"))
 }
 
 // openNoSymlinks opens rel under base after checking that no component
@@ -121,39 +223,6 @@ func splitDotDot(clean string) (string, string) {
 	}
 	return filepath.FromSlash(strings.Join(parts[:i], "/")),
 		filepath.FromSlash(strings.Join(parts[i:], "/"))
-}
-
-// relBelowWD reports whether clean, a cleaned absolute path, lies at or
-// below the working directory, and returns the relative path below it.
-// It compares file identity so a system symlink above the working
-// directory (such as /var on macOS) does not hide the match.
-func relBelowWD(clean string) (string, bool) {
-	wdInfo, err := os.Stat(".")
-	if err != nil {
-		return "", false
-	}
-	vol := filepath.VolumeName(clean)
-	afterVol := strings.TrimPrefix(clean, vol)
-	trimmed := strings.TrimPrefix(filepath.ToSlash(afterVol), "/")
-	prefix := vol + string(filepath.Separator)
-	if fi, err := os.Stat(prefix); err == nil && os.SameFile(wdInfo, fi) {
-		return filepath.FromSlash(trimmed), true
-	}
-	if trimmed == "" {
-		return "", false
-	}
-	parts := strings.Split(trimmed, "/")
-	for i, part := range parts {
-		prefix = filepath.Join(prefix, part)
-		fi, err := os.Stat(prefix)
-		if err != nil {
-			return "", false
-		}
-		if os.SameFile(wdInfo, fi) {
-			return filepath.FromSlash(strings.Join(parts[i+1:], "/")), true
-		}
-	}
-	return "", false
 }
 
 // readRegularFile opens path through r, confirms on the opened file
