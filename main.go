@@ -300,6 +300,9 @@ func matchModuleCache(root, module, version, cleanDir string) (string, bool) {
 		return "", false
 	}
 	suffix := filepath.FromSlash(escapeModPath(module)) + "@" + escapeModPath(version)
+	if !filepath.IsLocal(suffix) {
+		return "", false
+	}
 	expected := filepath.Clean(filepath.Join(cache, suffix))
 	resCache, err := filepath.EvalSymlinks(cache)
 	if err != nil {
@@ -310,11 +313,7 @@ func matchModuleCache(root, module, version, cleanDir string) (string, bool) {
 		return "", false
 	}
 	resolved, err := filepath.EvalSymlinks(cleanDir)
-	if err != nil {
-		return "", false
-	}
-	expResolved, err := filepath.EvalSymlinks(expected)
-	if err != nil || resolved != expResolved {
+	if err != nil || resolved != expectedRes {
 		return "", false
 	}
 	return resolved, true

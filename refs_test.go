@@ -637,6 +637,71 @@ func TestModuleDirAcceptsModuleCache(t *testing.T) {
 	is.True(dir != "")
 }
 
+func TestModuleDirRejectsSymlinkInModuleCache(t *testing.T) {
+	is := is.New(t)
+	t.Setenv("GOPROXY", "off")
+	t.Setenv("GOSUMDB", "off")
+
+	setupApp := func(cache string) (string, string) {
+		t.Helper()
+		t.Setenv("GOMODCACHE", cache)
+		write(t, filepath.Join(cache, "cache", "download", "example.com", "ext", "@v", "v1.0.0.info"),
+			`{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}`+"\n")
+		write(t, filepath.Join(cache, "cache", "download", "example.com", "ext", "@v", "v1.0.0.ziphash"),
+			"h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n")
+		write(t, filepath.Join(cache, "cache", "download", "example.com", "ext", "@v", "v1.0.0.mod"),
+			"module example.com/ext\n\ngo 1.24\n")
+		root := t.TempDir()
+		write(t, filepath.Join(root, "go.mod"),
+			"module example.com/app\n\ngo 1.24\n\nrequire example.com/ext v1.0.0\n")
+		write(t, filepath.Join(root, "go.sum"),
+			"example.com/ext v1.0.0 h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"+
+				"example.com/ext v1.0.0/go.mod h1:OpISOAdxTjXfaRu1smEL1Bk2VZds/23mgqZJdySDGyU=\n")
+		sheet := filepath.Join(root, "app.css")
+		write(t, sheet, "@layer components { .card { color: red; } }\n")
+		write(t, filepath.Join(root, "index.hml"), ".card\n")
+		return root, sheet
+	}
+
+	// Symlink at the versioned module directory inside GOMODCACHE.
+	outside := t.TempDir()
+	write(t, filepath.Join(outside, "ext.css"), "@layer components { .secret-leaf { color: red; } }\n")
+	leafCache := t.TempDir()
+	root, sheet := setupApp(leafCache)
+	is.NoErr(os.MkdirAll(filepath.Join(leafCache, "example.com"), 0o755))
+	is.NoErr(os.Symlink(outside, filepath.Join(leafCache, "example.com", "ext@v1.0.0")))
+
+	got, err := run(root, []string{sheet}, []string{"example.com/ext"}, nil, nil)
+	is.HasErr(err)
+	is.Eq(err.Error(), "module example.com/ext directory \""+filepath.Join(leafCache, "example.com", "ext@v1.0.0")+"\" is not allowed")
+	is.Eq(len(got), 0)
+
+	// Symlink at a parent directory below GOMODCACHE.
+	outsideParent := t.TempDir()
+	write(t, filepath.Join(outsideParent, "ext@v1.0.0", "ext.css"),
+		"@layer components { .secret-parent { color: red; } }\n")
+	parentCache := t.TempDir()
+	root, sheet = setupApp(parentCache)
+	is.NoErr(os.Symlink(outsideParent, filepath.Join(parentCache, "example.com")))
+
+	got, err = run(root, []string{sheet}, []string{"example.com/ext"}, nil, nil)
+	is.HasErr(err)
+	is.Eq(err.Error(), "module example.com/ext directory \""+filepath.Join(parentCache, "example.com", "ext@v1.0.0")+"\" is not allowed")
+	is.Eq(len(got), 0)
+
+	// Real versioned directory inside a GOMODCACHE reached through a symlink.
+	realCache := t.TempDir()
+	write(t, filepath.Join(realCache, "example.com", "ext@v1.0.0", "ext.css"),
+		"@layer components { .real-mod { color: red; } }\n")
+	cacheLink := filepath.Join(t.TempDir(), "modcache-link")
+	is.NoErr(os.Symlink(realCache, cacheLink))
+	root, sheet = setupApp(cacheLink)
+
+	got, err = run(root, []string{sheet}, []string{"example.com/ext"}, nil, nil)
+	is.NoErr(err)
+	is.Eq(got, []string{"unused: .real-mod"})
+}
+
 func TestModuleDirErrorHidesOutsideMetadata(t *testing.T) {
 	t.Parallel()
 	is := is.New(t)
