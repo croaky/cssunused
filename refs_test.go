@@ -822,6 +822,50 @@ func TestRefsRejectsGoItCannotParse(t *testing.T) {
 	is.HasErr(err)
 }
 
+// A long chain makes a deep tree, and a walk that recurses once per
+// level overflows the stack, which no recover can catch.
+func TestRefsRejectsADeepGoFile(t *testing.T) {
+	t.Parallel()
+	chain := strings.Repeat("A|", maxGoDepth) + "A"
+	for name, src := range map[string]string{
+		"union":      "package web\n\ntype T interface{ " + chain + " }\n",
+		"class func": "package web\n\nfunc class() { type T interface{ " + chain + " } }\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			is := is.New(t)
+			root := t.TempDir()
+			write(t, filepath.Join(root, "deep.go"), src)
+
+			_, err := Refs(root, nil)
+			is.HasErr(err)
+			is.Eq(err.Error(), "deep.go: syntax tree is deeper than 100000 levels")
+		})
+	}
+}
+
+// The parser recurses over a long union inside itself, so only the
+// size of the file bounds that recursion.
+func TestRefsBoundsTheSizeOfAGoFile(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+	root := t.TempDir()
+	path := filepath.Join(root, "big.go")
+	head := "package web\n\ntype T interface{ A"
+	tail := " }\n"
+	union := strings.Repeat("|A", (maxGoBytes-len(head)-len(tail))/2)
+
+	write(t, path, head+union+tail)
+	_, err := Refs(root, nil)
+	is.HasErr(err)
+	is.Eq(err.Error(), "big.go: syntax tree is deeper than 100000 levels")
+
+	write(t, path, head+union+tail+strings.Repeat("\n", maxGoBytes))
+	_, err = Refs(root, nil)
+	is.HasErr(err)
+	is.Eq(err.Error(), "big.go: Go file is larger than 4194304 bytes")
+}
+
 // run reads each sheet, reports each class that nothing renders, and
 // lints each sheet under its own path. A __ class in the markup fails
 // once, whatever the number of sheets.

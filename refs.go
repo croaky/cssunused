@@ -494,6 +494,39 @@ func scriptClasses(src string, builderRE *regexp.Regexp) []string {
 	return out
 }
 
+// The bounds of a .go file under check. A deeply recursive read of one
+// overflows the stack, which kills the process and no recover catches.
+//
+// maxGoBytes bounds the recursion inside go/parser, which the caller
+// cannot reach: a level of the tree takes at least two bytes of source.
+// maxGoDepth bounds the walk of the tree. It is the nesting limit of
+// go/parser, which does not count every construct, such as a union.
+const (
+	maxGoBytes = 4 << 20
+	maxGoDepth = 100_000
+)
+
+// inspect calls f for each node under root, as ast.Inspect does. It
+// reports false if the tree is deeper than maxGoDepth, and then f did
+// not see every node.
+func inspect(root ast.Node, f func(ast.Node)) bool {
+	depth, ok := 0, true
+	ast.Inspect(root, func(n ast.Node) bool {
+		if n == nil {
+			depth--
+			return true
+		}
+		if !ok || depth >= maxGoDepth {
+			ok = false
+			return false
+		}
+		depth++
+		f(n)
+		return true
+	})
+	return ok
+}
+
 // goClasses reads the class names a Go file writes: the literals a
 // function named for a class returns, the literal a template local named
 // for a class holds, the literal a variable or a field named for a
@@ -501,27 +534,33 @@ func scriptClasses(src string, builderRE *regexp.Regexp) []string {
 // class. Handlers hand a class to a template one of those ways, and a
 // package that writes markup names each class once as a const.
 func goClasses(path, src string) ([]string, error) {
-	file, err := parser.ParseFile(token.NewFileSet(), path, src, 0)
+	if len(src) > maxGoBytes {
+		return nil, fmt.Errorf("%s: Go file is larger than %d bytes", path, maxGoBytes)
+	}
+	// Object resolution recurses over the whole tree, and nothing here
+	// reads what it records.
+	file, err := parser.ParseFile(token.NewFileSet(), path, src, parser.SkipObjectResolution)
 	if err != nil {
 		return nil, err
 	}
 	var out []string
-	ast.Inspect(file, func(n ast.Node) bool {
+	// The walk of a function body starts inside the walk of the file, so
+	// its depth is within the bound that the outer walk checks.
+	ok := inspect(file, func(n ast.Node) {
 		switch node := n.(type) {
 		case *ast.FuncDecl:
 			if node.Body == nil || !isClassName(node.Name.Name) {
-				return true
+				return
 			}
-			ast.Inspect(node.Body, func(inner ast.Node) bool {
+			inspect(node.Body, func(inner ast.Node) {
 				if lit, ok := inner.(*ast.BasicLit); ok {
 					out = append(out, words(lit.Value)...)
 				}
-				return true
 			})
 		case *ast.KeyValueExpr:
 			lit, ok := node.Value.(*ast.BasicLit)
 			if !ok {
-				return true
+				return
 			}
 			switch key := node.Key.(type) {
 			case *ast.BasicLit:
@@ -564,8 +603,10 @@ func goClasses(path, src string) ([]string, error) {
 				}
 			}
 		}
-		return true
 	})
+	if !ok {
+		return nil, fmt.Errorf("%s: syntax tree is deeper than %d levels", path, maxGoDepth)
+	}
 	return out, nil
 }
 
