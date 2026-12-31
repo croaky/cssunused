@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/croaky/is"
 )
@@ -853,17 +854,13 @@ func TestRefsBoundsTheSizeOfAGoFile(t *testing.T) {
 	path := filepath.Join(root, "big.go")
 	head := "package web\n\ntype T interface{ A"
 	tail := " }\n"
-	union := strings.Repeat("|A", (maxGoBytes-len(head)-len(tail))/2)
+	union := strings.Repeat("|A", (maxFileBytes-len(head)-len(tail))/2)
 
 	write(t, path, head+union+tail)
 	_, err := Refs(root, nil)
 	is.HasErr(err)
 	is.Eq(err.Error(), "big.go: syntax tree is deeper than 100000 levels")
 
-	write(t, path, head+union+tail+strings.Repeat("\n", maxGoBytes))
-	_, err = Refs(root, nil)
-	is.HasErr(err)
-	is.Eq(err.Error(), "big.go: Go file is larger than 4194304 bytes")
 }
 
 // run reads each sheet, reports each class that nothing renders, and
@@ -960,4 +957,54 @@ func TestReadModule(t *testing.T) {
 	write(t, filepath.Join(empty, "doc.go"), "package empty\n")
 	_, _, err = readModule(empty, nil)
 	is.HasErr(err)
+}
+
+// A file over the limit fails the run for each scanned type, so one
+// file cannot use all the memory of the runner.
+func TestRefsBoundsTheSizeOfAFile(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"big.hml", "big.html", "big.ts", "big.js", "big.go"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			is := is.New(t)
+			root := t.TempDir()
+			write(t, filepath.Join(root, name), strings.Repeat("\n", maxFileBytes+1))
+
+			_, err := Refs(root, nil)
+			is.HasErr(err)
+			is.Eq(err.Error(), name+": file is larger than 4194304 bytes")
+		})
+	}
+}
+
+// A sheet and the .css file of a module have the same limit.
+func TestRunBoundsTheSizeOfAStylesheet(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+	root := t.TempDir()
+	big := strings.Repeat("\n", maxFileBytes+1)
+	write(t, filepath.Join(root, "app.css"), big)
+
+	_, err := run(root, []string{filepath.Join(root, "app.css")}, nil, nil, nil)
+	is.HasErr(err)
+	is.Eq(err.Error(), "app.css: file is larger than 4194304 bytes")
+
+	r, err := openRoot(root)
+	is.NoErr(err)
+	defer r.Close()
+	_, err = moduleClasses(r)
+	is.HasErr(err)
+	is.Eq(err.Error(), "app.css: file is larger than 4194304 bytes")
+}
+
+// Some malformed files keep go/parser busy for minutes, so a parse has
+// a time limit.
+func TestParseGoStopsAtTheTimeLimit(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+	src := "package web\n" + strings.Repeat("func f() {}\n", 100_000)
+
+	_, err := parseGo("slow.go", src, time.Nanosecond)
+	is.HasErr(err)
+	is.Eq(err.Error(), "slow.go: parse takes more than 1ns")
 }

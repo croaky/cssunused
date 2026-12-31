@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // skipDirs are directories whose contents cannot vouch for a selector.
@@ -226,7 +227,8 @@ func splitDotDot(clean string) (string, string) {
 }
 
 // readRegularFile opens path through r, confirms on the opened file
-// that it is a regular file, and returns its contents.
+// that it is a regular file, and returns its contents. A file larger
+// than maxFileBytes is an error. The limit applies during the read.
 func readRegularFile(r *os.Root, path string) ([]byte, error) {
 	f, err := r.Open(path)
 	if err != nil {
@@ -240,7 +242,14 @@ func readRegularFile(r *os.Root, path string) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
-	return io.ReadAll(f)
+	b, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxFileBytes {
+		return nil, fmt.Errorf("%s: file is larger than %d bytes", path, maxFileBytes)
+	}
+	return b, nil
 }
 
 func refsInRoot(r *os.Root, root string, builders []string) (map[string]bool, error) {
@@ -494,17 +503,45 @@ func scriptClasses(src string, builderRE *regexp.Regexp) []string {
 	return out
 }
 
-// The bounds of a .go file under check. A deeply recursive read of one
-// overflows the stack, which kills the process and no recover catches.
+// The bounds of a file under check.
 //
-// maxGoBytes bounds the recursion inside go/parser, which the caller
-// cannot reach: a level of the tree takes at least two bytes of source.
+// maxFileBytes bounds the memory that one file takes. The .hml readers
+// use up to 36 times the size of a file. It also bounds the recursion
+// inside go/parser, which the caller cannot reach: a level of the tree
+// takes at least two bytes of source. A deeply recursive read overflows
+// the stack, which kills the process and no recover catches.
+//
 // maxGoDepth bounds the walk of the tree. It is the nesting limit of
 // go/parser, which does not count every construct, such as a union.
+//
+// maxGoParse bounds the time of one parse. The error recovery of
+// go/parser is quadratic on some malformed files.
 const (
-	maxGoBytes = 4 << 20
-	maxGoDepth = 100_000
+	maxFileBytes = 4 << 20
+	maxGoDepth   = 100_000
+	maxGoParse   = 10 * time.Second
 )
+
+// parseGo parses src, and fails when the parse takes more than limit.
+// go/parser cannot be stopped, so its goroutine runs on until the
+// process exits with the error.
+func parseGo(path, src string, limit time.Duration) (*ast.File, error) {
+	var file *ast.File
+	var err error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// Object resolution recurses over the whole tree, and nothing
+		// here reads what it records.
+		file, err = parser.ParseFile(token.NewFileSet(), path, src, parser.SkipObjectResolution)
+	}()
+	select {
+	case <-done:
+		return file, err
+	case <-time.After(limit):
+		return nil, fmt.Errorf("%s: parse takes more than %s", path, limit)
+	}
+}
 
 // inspect calls f for each node under root, as ast.Inspect does. It
 // reports false if the tree is deeper than maxGoDepth, and then f did
@@ -534,12 +571,7 @@ func inspect(root ast.Node, f func(ast.Node)) bool {
 // class. Handlers hand a class to a template one of those ways, and a
 // package that writes markup names each class once as a const.
 func goClasses(path, src string) ([]string, error) {
-	if len(src) > maxGoBytes {
-		return nil, fmt.Errorf("%s: Go file is larger than %d bytes", path, maxGoBytes)
-	}
-	// Object resolution recurses over the whole tree, and nothing here
-	// reads what it records.
-	file, err := parser.ParseFile(token.NewFileSet(), path, src, parser.SkipObjectResolution)
+	file, err := parseGo(path, src, maxGoParse)
 	if err != nil {
 		return nil, err
 	}

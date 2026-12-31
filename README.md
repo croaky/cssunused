@@ -110,9 +110,12 @@ later.
 
 An empty result from the parse of a sheet is an error, not a pass: it
 means the sheet moved or the parse broke. A Go file the parser cannot
-read is an error for the same reason. A `.go` file larger than 4 MiB
-is also an error, and so is a syntax tree deeper than 100,000 levels.
-These limits prevent a stack overflow that stops the process.
+read is an error for the same reason. A file larger
+than 4 MiB is also an error: a sheet, a source file, or a `.css` file
+of a module. So is a `.go` file whose parse takes more than 10 seconds,
+or whose syntax tree is deeper than 100,000 levels. These limits bound
+the memory and the time of a run, and prevent a stack overflow that
+stops the process.
 
 ## No allowlist
 
