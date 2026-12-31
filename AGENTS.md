@@ -156,6 +156,9 @@ tell what it is or whether it overlaps what they are about to start. A
 rough sentence beats an empty one, and the description gets rewritten
 before the merge anyway.
 
+`SECURITY.md` holds the threat model. A change that accepts a risk adds
+it there.
+
 Push with `soc push --wait`, which waits for the checks, rather than
 sleeping and then reading. `--wait` follows the commit in the worktree
 it runs in, exits nonzero when a check failed, and gives up after ten
